@@ -857,3 +857,78 @@ func TestSetEnvDoubleStdinUsage(t *testing.T) {
 	err = opts.RunEnv()
 	assert.ErrorIs(t, err, resource.StdinMultiUseError)
 }
+
+func TestSetEnvRemoveMultipleResources(t *testing.T) {
+	deployment := func(name string) *appsv1.Deployment {
+		return &appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
+			Spec: appsv1.DeploymentSpec{
+				Template: corev1.PodTemplateSpec{
+					Spec: corev1.PodSpec{
+						Containers: []corev1.Container{
+							{
+								Name:  "nginx",
+								Image: "nginx",
+								Env:   []corev1.EnvVar{{Name: "FOO", Value: "bar"}},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	tests := []struct {
+		name      string
+		args      []string
+		envParams []string
+	}{
+		{
+			name:      "removal with --env flag",
+			args:      []string{"deployment", "a", "b"},
+			envParams: []string{"FOO-"},
+		},
+		{
+			name: "removal as positional argument",
+			args: []string{"deployment", "a", "b", "FOO-"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tf := cmdtesting.NewTestFactory().WithNamespace("test")
+			defer tf.Cleanup()
+
+			patched := []string{}
+			tf.Client = &fake.RESTClient{
+				GroupVersion:         appsv1.SchemeGroupVersion,
+				NegotiatedSerializer: scheme.Codecs.WithoutConversion(),
+				Client: fake.CreateHTTPClient(func(req *http.Request) (*http.Response, error) {
+					name := strings.TrimPrefix(req.URL.Path, "/namespaces/test/deployments/")
+					if name != "a" && name != "b" {
+						t.Errorf("unexpected request: %s %s", req.Method, req.URL.Path)
+						return nil, fmt.Errorf("unexpected request")
+					}
+					if req.Method == http.MethodPatch {
+						body, err := io.ReadAll(req.Body)
+						if err != nil {
+							return nil, err
+						}
+						assert.Contains(t, string(body), `"env":null`)
+						patched = append(patched, name)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: objBody(deployment(name))}, nil
+				}),
+			}
+
+			streams := genericiooptions.NewTestIOStreamsDiscard()
+			opts := NewEnvOptions(streams)
+			opts.PrintFlags = genericclioptions.NewPrintFlags("").WithDefaultOutput("name").WithTypeSetter(scheme.Scheme)
+			opts.EnvParams = tt.envParams
+			err := opts.Complete(tf, NewCmdEnv(tf, streams), tt.args)
+			assert.NoError(t, err)
+			err = opts.RunEnv()
+			assert.NoError(t, err)
+			assert.Equal(t, []string{"a", "b"}, patched)
+		})
+	}
+}
